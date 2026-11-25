@@ -557,9 +557,230 @@
   };
 
   /* =====================================================
+     SITE SEARCH (header box + /search/ results page)
+     Index: /search-index.json, built by tools/build_search_index.py
+  ===================================================== */
+  const MAIN_SCRIPT_SRC = (document.currentScript && document.currentScript.src) || '';
+  const SITE_ROOT = MAIN_SCRIPT_SRC
+    ? new URL('../', MAIN_SCRIPT_SRC.split('?')[0]).href
+    : location.origin + '/';
+  const SEARCH_PAGE = SITE_ROOT + 'search/';
+  let searchIndexPromise = null;
+
+  function loadSearchIndex() {
+    if (!searchIndexPromise) {
+      searchIndexPromise = fetch(SITE_ROOT + 'search-index.json?v=1')
+        .then((r) => { if (!r.ok) throw new Error('index ' + r.status); return r.json(); })
+        .then((items) => items.map((it) => Object.assign(it, {
+          _t: normalize(it.t), _d: normalize(it.d), _h: normalize(it.h), _b: normalize(it.b), _s: normalize(it.s),
+        })))
+        .catch((err) => { searchIndexPromise = null; throw err; });
+    }
+    return searchIndexPromise;
+  }
+
+  function normalize(s) {
+    return (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[’‘]/g, "'");
+  }
+
+  function escapeHtml(s) {
+    return (s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function queryTerms(q) {
+    return normalize(q).split(/[^a-z0-9']+/).map((t) => t.replace(/^'+|'+$/g, '')).filter((t) => t.length > 1 || /\d/.test(t));
+  }
+
+  function searchArticles(items, q) {
+    const terms = queryTerms(q);
+    if (!terms.length) return [];
+    const phrase = normalize(q).trim();
+    const results = [];
+    items.forEach((it) => {
+      let score = 0;
+      for (const term of terms) {
+        const wordStart = new RegExp('(^|[^a-z0-9])' + escapeRegExp(term));
+        let s = 0;
+        if (it._t.includes(term)) s += wordStart.test(it._t) ? 14 : 8;
+        if (it._h.includes(term)) s += 5;
+        if (it._d.includes(term)) s += 4;
+        if (it._s.includes(term)) s += 3;
+        if (it._b.includes(term)) s += 1;
+        if (!s) return; // every word must match somewhere
+        score += s;
+      }
+      if (terms.length > 1 && it._t.includes(phrase)) score += 20;
+      results.push({ item: it, score });
+    });
+    return results.sort((a, b) => b.score - a.score || a.item.t.length - b.item.t.length).map((r) => r.item);
+  }
+
+  function highlight(text, q) {
+    const terms = queryTerms(q).sort((a, b) => b.length - a.length);
+    if (!terms.length) return escapeHtml(text);
+    const re = new RegExp('(' + terms.map(escapeRegExp).join('|') + ')', 'gi');
+    // split() with a capture group puts matches at odd indexes
+    return (text || '').split(re).map((part, i) => (i % 2 ? '<mark>' + escapeHtml(part) + '</mark>' : escapeHtml(part))).join('');
+  }
+
+  function snippet(it) {
+    const text = it.d || it.b || '';
+    return text.length > 170 ? text.slice(0, 167).replace(/\s+\S*$/, '') + '…' : text;
+  }
+
+  function initHeaderSearch() {
+    const header = document.querySelector('.site-header');
+    const cta = header && header.querySelector('.header-cta');
+    if (!header || !cta || header.querySelector('.search-toggle')) return;
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'search-toggle';
+    toggle.setAttribute('aria-label', 'Search articles');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', 'siteSearch');
+    toggle.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+    cta.insertBefore(toggle, cta.firstChild);
+
+    const panel = document.createElement('div');
+    panel.className = 'site-search';
+    panel.id = 'siteSearch';
+    panel.hidden = true;
+    panel.innerHTML =
+      '<div class="container">' +
+        '<form class="site-search-form" role="search" action="' + SEARCH_PAGE + '" method="get">' +
+          '<label for="siteSearchInput" class="sr-only">Search articles</label>' +
+          '<input id="siteSearchInput" type="search" name="q" autocomplete="off" spellcheck="false" ' +
+            'placeholder="Search articles: tickets, opening hours, Sistine Chapel…" ' +
+            'role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="siteSearchList">' +
+          '<button type="submit" class="btn btn-primary btn-sm">Search</button>' +
+        '</form>' +
+        '<div class="site-search-results" id="siteSearchList" role="listbox" aria-label="Matching articles"></div>' +
+      '</div>';
+    header.appendChild(panel);
+
+    const input = panel.querySelector('input');
+    const list = panel.querySelector('.site-search-results');
+    let active = -1;
+    let lastQuery = '';
+
+    const open = () => {
+      panel.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+      toggle.classList.add('active');
+      input.focus();
+      loadSearchIndex().catch(() => {});
+    };
+    const close = () => {
+      panel.hidden = true;
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.classList.remove('active');
+      input.setAttribute('aria-expanded', 'false');
+    };
+
+    const setActive = (i) => {
+      const opts = list.querySelectorAll('[role="option"]');
+      if (!opts.length) return;
+      active = (i + opts.length) % opts.length;
+      opts.forEach((o, n) => o.setAttribute('aria-selected', n === active ? 'true' : 'false'));
+      opts[active].scrollIntoView({ block: 'nearest' });
+    };
+
+    const render = () => {
+      const q = input.value.trim();
+      lastQuery = q;
+      active = -1;
+      if (!q) { list.innerHTML = ''; input.setAttribute('aria-expanded', 'false'); return; }
+      loadSearchIndex().then((items) => {
+        if (q !== lastQuery) return;
+        const hits = searchArticles(items, q);
+        input.setAttribute('aria-expanded', 'true');
+        if (!hits.length) {
+          list.innerHTML = '<p class="site-search-empty">No articles found for “' + escapeHtml(q) + '”. Try another word, e.g. <em>tickets</em> or <em>dress code</em>.</p>';
+          return;
+        }
+        list.innerHTML = hits.slice(0, 7).map((it) =>
+          '<a role="option" aria-selected="false" class="site-search-item" href="' + SITE_ROOT + it.u + '">' +
+            '<span class="site-search-section">' + escapeHtml(it.s) + '</span>' +
+            '<span class="site-search-title">' + highlight(it.t, q) + '</span>' +
+            '<span class="site-search-snippet">' + highlight(snippet(it), q) + '</span>' +
+          '</a>').join('') +
+          '<a class="site-search-all" href="' + SEARCH_PAGE + '?q=' + encodeURIComponent(q) + '">See all ' + hits.length + ' result' + (hits.length === 1 ? '' : 's') + ' for “' + escapeHtml(q) + '” &rarr;</a>';
+      }).catch(() => {
+        list.innerHTML = '<p class="site-search-empty">Search is unavailable right now. Press Enter to try the search page.</p>';
+      });
+    };
+
+    let timer;
+    input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(render, 120); });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') { e.preventDefault(); setActive(active + 1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); setActive(active - 1); }
+      else if (e.key === 'Enter' && active >= 0) {
+        const opt = list.querySelectorAll('[role="option"]')[active];
+        if (opt) { e.preventDefault(); location.href = opt.href; }
+      } else if (e.key === 'Escape') { close(); toggle.focus(); }
+    });
+    panel.querySelector('form').addEventListener('submit', (e) => {
+      if (!input.value.trim()) { e.preventDefault(); input.focus(); }
+    });
+
+    toggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (panel.hidden) open(); else close();
+    });
+    document.addEventListener('click', (e) => {
+      if (!panel.hidden && !panel.contains(e.target) && !toggle.contains(e.target)) close();
+    });
+    document.addEventListener('keydown', (e) => {
+      const tag = (e.target.tagName || '').toLowerCase();
+      if (e.key === '/' && panel.hidden && !['input', 'textarea', 'select'].includes(tag) && !e.target.isContentEditable) {
+        e.preventDefault();
+        open();
+      }
+    });
+  }
+
+  function initSearchPage() {
+    const box = document.getElementById('searchPageResults');
+    if (!box) return;
+    const form = document.getElementById('searchPageForm');
+    const input = form && form.querySelector('input[name="q"]');
+    const heading = document.getElementById('searchPageHeading');
+    const q = (new URLSearchParams(location.search).get('q') || '').trim().slice(0, 100);
+    if (input) { input.value = q; if (!q) input.focus(); }
+    if (!q) { box.innerHTML = '<p class="search-page-status">Type a word above to search all our Vatican guides and tour articles.</p>'; return; }
+    if (heading) heading.textContent = 'Results for “' + q + '”';
+    document.title = 'Search: ' + q + ' | VaticanMuseum-Tickets.co';
+    box.innerHTML = '<p class="search-page-status">Searching…</p>';
+    loadSearchIndex().then((items) => {
+      const hits = searchArticles(items, q);
+      if (!hits.length) {
+        box.innerHTML = '<p class="search-page-status" role="status">No articles match “' + escapeHtml(q) + '”. Try fewer or different words, or browse <a href="' + SITE_ROOT + 'plan-your-visit/">Plan Your Visit</a>, <a href="' + SITE_ROOT + 'tours/">Tours</a> and <a href="' + SITE_ROOT + 'what-to-see/">What to See</a>.</p>';
+        return;
+      }
+      box.innerHTML = '<p class="search-page-status" role="status">' + hits.length + ' article' + (hits.length === 1 ? '' : 's') + ' found</p>' +
+        '<ol class="search-page-list">' + hits.map((it) =>
+          '<li><a class="search-page-item" href="' + SITE_ROOT + it.u + '">' +
+            '<span class="site-search-section">' + escapeHtml(it.s) + '</span>' +
+            '<span class="search-page-title">' + highlight(it.t, q) + '</span>' +
+            '<span class="site-search-snippet">' + highlight(snippet(it), q) + '</span>' +
+          '</a></li>').join('') + '</ol>';
+    }).catch(() => {
+      box.innerHTML = '<p class="search-page-status">Search is unavailable right now. Please try again later.</p>';
+    });
+  }
+
+  /* =====================================================
      INIT
   ===================================================== */
   document.addEventListener('DOMContentLoaded', () => {
+    initHeaderSearch();
+    initSearchPage();
     initWebMCP();
     initExternalLinks();
     initNavDropdowns();
